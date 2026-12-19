@@ -110,6 +110,8 @@ void loop() {
   // using motor.voltage_limit and motor.velocity_limit
   // to turn the motor "backwards", just set a negative target_velocity
   motor.move(target_velocity);
+  // SimpleFOC 2.4 applies phase voltages here, even in open-loop mode.
+  motor.loopFOC();
 
   // user communication
   command.run();

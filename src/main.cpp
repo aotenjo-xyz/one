@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <math.h>
 #include "CANProfile.h"
+#include "CANPayload.h"
 #include "MotorConfig.h"
 #include "STM32CAN.h"
 #include "SPI.h"
@@ -64,8 +65,8 @@ void sendPIDConfig(uint32_t cmdId) {
                      motor.voltage_limit,  motor.velocity_limit,
                      motor.LPF_velocity.Tf};
 
-  memcpy(txData, config, sizeof(config));
-  CANFD_SendMessage(cmdId, txData, sizeof(config));
+  CANPayload::encodeConfig(txData, config);
+  CANFD_SendMessage(cmdId, txData, CANPayload::configFrameBytes);
 }
 
 /**
@@ -231,86 +232,38 @@ void CANFD_CheckReceived(void) {
   if (HAL_FDCAN_GetRxMessage(&hfdcan1, FDCAN_RX_FIFO0, &rxHeader, rxData) ==
       HAL_OK) {
 
-    uint8_t dataLength = GetBytesFromFDCANDataLength(rxHeader.DataLength);
+    if (rxHeader.IdType != FDCAN_STANDARD_ID ||
+        rxHeader.RxFrameType != FDCAN_DATA_FRAME)
+      return;
 
-    Serial1.print("ID: 0x");
-    Serial1.print(rxHeader.Identifier, HEX);
-    Serial1.print(" (");
-    Serial1.print(dataLength);
-    Serial1.print(" bytes)");
-
-    // Check if this is CAN FD format
-    if (rxHeader.FDFormat == FDCAN_FD_CAN) {
-      Serial1.print(" [CAN FD]");
-      if (rxHeader.BitRateSwitch == FDCAN_BRS_ON) {
-        Serial1.print(" [BRS]");
-      }
-    } else {
-      Serial1.print(" [Classic CAN]");
+    const uint8_t length = GetBytesFromFDCANDataLength(rxHeader.DataLength);
+    switch (rxHeader.Identifier) {
+    case ESTOP:
+      EmergencyStop();
+      break;
+    case ANGL_CNTL_CMD:
+      CANPayload::decodeAngle(rxData, length, targetAngle);
+      break;
+    case ANGL_REQUEST_CMD:
+      packFloatIntoCanMessage(txData, motor.shaft_angle);
+      CANFD_SendMessage(ANGL_REQUEST_CMD, txData, 4);
+      break;
+    case VSENSE_CMD:
+      packFloatIntoCanMessage(txData, readVoltage());
+      CANFD_SendMessage(VSENSE_CMD, txData, 4);
+      break;
+    case PID_CONFIG_CMD: {
+      CANPayload::Config config{};
+      const uint8_t count = CANPayload::decodeConfig(rxData, length, config);
+      if (count)
+        applyPIDConfig(config, count);
+      break;
     }
-    Serial1.println();
-
-    if (dataLength <= 8 || dataLength == 16 || dataLength == 32) {
-      switch (rxHeader.Identifier) {
-      case ANGL_CNTL_CMD:
-        targetAngle = unpackFloatFromCanMessage(rxData);
-        Serial1.print("Target angle set to: ");
-        Serial1.println(targetAngle);
-        break;
-      case ANGL_REQUEST_CMD:
-        Serial1.print("Current motor angle: ");
-        Serial1.println(motor.shaft_angle);
-        packFloatIntoCanMessage(txData, motor.shaft_angle);
-        CANFD_SendMessage(ANGL_REQUEST_CMD, txData, 4);
-        break;
-      case VSENSE_CMD: {
-        Serial1.print("Current motor voltage: ");
-        float vccVoltage = readVoltage();
-        Serial1.println(vccVoltage);
-        packFloatIntoCanMessage(txData, vccVoltage);
-        CANFD_SendMessage(VSENSE_CMD, txData, 4);
-        break;
-      }
-      case PID_CONFIG_CMD: {
-        uint8_t floatCount = dataLength / sizeof(float);
-        if (floatCount == 4 || floatCount == 8) {
-          float config[7] = {0};
-          memcpy(config, rxData, dataLength);
-          applyPIDConfig(config, floatCount);
-
-          Serial1.print("PID config updated: P=");
-          Serial1.print(motor.PID_velocity.P);
-          Serial1.print(" I=");
-          Serial1.print(motor.PID_velocity.I);
-          Serial1.print(" D=");
-          Serial1.print(motor.PID_velocity.D);
-          Serial1.print(" angleP=");
-          Serial1.print(motor.P_angle.P);
-          Serial1.print(" voltageLimit=");
-          Serial1.print(motor.voltage_limit);
-          Serial1.print(" velocityLimit=");
-          Serial1.print(motor.velocity_limit);
-          Serial1.print(" tf=");
-          Serial1.println(motor.LPF_velocity.Tf);
-        } else {
-          Serial1.print("Invalid PID config size: ");
-          Serial1.print(dataLength);
-          Serial1.println(" bytes");
-        }
-        break;
-      }
-      case PID_CONFIG_REQUEST_CMD:
-        sendPIDConfig(PID_CONFIG_REQUEST_CMD);
-        break;
-      case ESTOP:
-        Serial1.println("ESTOP");
-        EmergencyStop();
-        break;
-      default:
-        Serial1.printf("y:0x%x DLC=0x%x ", rxHeader.Identifier,
-                       rxHeader.DataLength);
-        Serial1.println();
-      }
+    case PID_CONFIG_REQUEST_CMD:
+      sendPIDConfig(PID_CONFIG_REQUEST_CMD);
+      break;
+    default:
+      return;
     }
 
     // Toggle LED when message received
